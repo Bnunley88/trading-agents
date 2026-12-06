@@ -72,6 +72,9 @@ effective_trailing_stops  = {}   # conviction-adjusted trailing stop % actually 
 last_signal_confirmation  = {}   # last known True/False/None from get_signal_confirmation per symbol —
                                   # used so the stop only moves when this actually CHANGES, not every poll
 profit_ceilings           = {}   # per-stock MFE-based profit ceiling % (from research_agent/backtest)
+entry_context            = {}   # per-symbol snapshot taken at entry (NQ futures %, VIX, conviction, entry time).
+                                 # Written into the MAE/MFE log on exit so we can later test whether stop-outs
+                                 # cluster on weak-open days. Survives restarts via position_state_cache.json.
 consecutive_loss_days    = 0
 daily_start_value        = 0.0
 yesterdays_exits         = []
@@ -86,6 +89,9 @@ MAX_POSITIONS             = 5   # nudged up from 3 — days with 9+ candidates p
                                  # only using 2-3 slots; lets more of those get taken without
                                  # changing anything about how each individual trade is sized/exited
 MIN_BUYING_POWER          = 1000.0
+FILL_WAIT_TIMEOUT_SECONDS = 30    # how long the morning session waits for new buys to show up as positions
+FILL_WAIT_POLL_SECONDS    = 2     # (was a flat 3s sleep — the fill often hadn't registered yet, which caused a
+                                  # false "possible fill failure" warning and a premature sync removal)
 
 # ---- DAILY LOSS LIMIT ----
 DAILY_LOSS_LIMIT_PCT    = 2.0
@@ -207,6 +213,7 @@ def save_position_state():
             "profit_ceilings":          profit_ceilings,
             "effective_trailing_stops": effective_trailing_stops,
             "last_signal_confirmation": last_signal_confirmation,
+            "entry_context":            entry_context,
         }
         with open(POSITION_STATE_FILE, "w") as f:
             json.dump(data, f, indent=2)
@@ -236,6 +243,7 @@ def load_position_state():
         profit_ceilings.update(data.get("profit_ceilings", {}))
         effective_trailing_stops.update(data.get("effective_trailing_stops", {}))
         last_signal_confirmation.update(data.get("last_signal_confirmation", {}))
+        entry_context.update(data.get("entry_context", {}))
 
         print(f"🔁 Restored position state from cache: {len(entry_dates)} entry date(s), "
               f"{len(trailing_stops)} trailing stop(s), {len(profit_ceilings)} profit ceiling(s)")
@@ -245,9 +253,38 @@ def load_position_state():
         print(f"⚠️ Could not load position state cache ({e}) — starting fresh.")
 
 
-def log_mae_mfe(symbol, entry_price, low_price, high_price, exit_price, exit_reason):
+def _parse_alpaca_ts(value):
+    """Alpaca timestamps are RFC3339 strings, sometimes with nanosecond precision.
+    Returns a timezone-aware datetime, or None if it can't be parsed — callers treat
+    None as 'unknown', never as an error."""
+    try:
+        s = str(value).replace("Z", "+00:00")
+        if "." in s:
+            head, rest = s.split(".", 1)
+            frac, tz = rest, ""
+            for i, ch in enumerate(rest):
+                if not ch.isdigit():
+                    frac, tz = rest[:i], rest[i:]
+                    break
+            s = f"{head}.{frac[:6]}{tz}"
+        return datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+def _money(x):
+    return f"{'-' if x < 0 else '+'}${abs(x):,.2f}"
+
+
+def log_mae_mfe(symbol, entry_price, low_price, high_price, exit_price, exit_reason,
+                qty=None, entry_ctx=None, exit_dt=None, hold_minutes=None):
     """Append MAE/MFE data for a completed trade. backtest.py reads this to calibrate
-    per-stock stop losses (from MAE) and profit ceilings (from MFE) instead of flat %."""
+    per-stock stop losses (from MAE) and profit ceilings (from MFE) instead of flat %.
+
+    Dec 5 2026: also records dollar P&L (when share count is known), how long the trade
+    lasted, and the entry-time context (NQ futures %, VIX, conviction) so the record
+    book can answer "do stop-outs cluster on weak-open days?" with data. All new fields
+    are optional — older records without them still work everywhere they're read."""
     try:
         try:
             with open(MAE_MFE_LOG_FILE, "r") as f:
@@ -259,7 +296,9 @@ def log_mae_mfe(symbol, entry_price, low_price, high_price, exit_price, exit_rea
         mfe_pct = ((high_price - entry_price) / entry_price) * 100 if entry_price else 0.0
         pnl_pct = ((exit_price - entry_price) / entry_price) * 100 if entry_price else 0.0
 
-        log.append({
+        exit_dt = exit_dt or datetime.now()   # naive local (Central) time, same as before
+
+        record = {
             "symbol": symbol,
             "entry_price": entry_price,
             "low_price": low_price,
@@ -269,14 +308,37 @@ def log_mae_mfe(symbol, entry_price, low_price, high_price, exit_price, exit_rea
             "mfe_pct": round(mfe_pct, 3),
             "pnl_pct": round(pnl_pct, 3),
             "exit_reason": exit_reason,
-            "exit_time": datetime.now().isoformat(),
-        })
+            "exit_time": exit_dt.isoformat(),
+        }
+
+        if qty is not None:
+            record["qty"] = qty
+            record["pnl_dollars"] = round(qty * (exit_price - entry_price), 2)
+
+        if hold_minutes is None and entry_ctx and entry_ctx.get("entry_time"):
+            try:
+                hold_minutes = (exit_dt - datetime.fromisoformat(entry_ctx["entry_time"])).total_seconds() / 60
+            except Exception:
+                hold_minutes = None
+        if hold_minutes is not None:
+            record["hold_minutes"] = round(hold_minutes, 1)
+
+        if entry_ctx:
+            if entry_ctx.get("nq_futures_pct") is not None:
+                record["nq_futures_pct"] = entry_ctx["nq_futures_pct"]
+            if entry_ctx.get("vix") is not None:
+                record["vix_at_entry"] = round(float(entry_ctx["vix"]), 1)
+            if entry_ctx.get("conviction") is not None:
+                record["conviction"] = round(float(entry_ctx["conviction"]), 2)
+
+        log.append(record)
 
         with open(MAE_MFE_LOG_FILE, "w") as f:
             json.dump(log, f, indent=2)
 
+        dollars = f" ({_money(record['pnl_dollars'])})" if "pnl_dollars" in record else ""
         print(f"📝 MAE/MFE logged for {symbol}: MAE={mae_pct:.2f}% MFE={mfe_pct:.2f}% "
-              f"PnL={pnl_pct:.2f}% (reason: {exit_reason})")
+              f"PnL={pnl_pct:.2f}%{dollars} (reason: {exit_reason})")
     except Exception as e:
         print(f"⚠️ Could not log MAE/MFE for {symbol}: {e}")
 
@@ -342,7 +404,12 @@ def reconcile_untracked_exits():
     for sell_order in filled_sells:
         symbol    = sell_order.symbol
         filled_at = sell_order.filled_at
-        exit_date = str(filled_at)[:10]
+
+        # True fill time in local (Central) time, so a backfilled stop-out is dated and
+        # timed when it actually happened — not whenever the reconciliation happened to run.
+        sell_dt    = _parse_alpaca_ts(filled_at)
+        sell_local = sell_dt.astimezone().replace(tzinfo=None) if sell_dt else None
+        exit_date  = sell_local.date().isoformat() if sell_local else str(filled_at)[:10]
 
         if (symbol, exit_date) in logged_keys:
             continue
@@ -352,6 +419,7 @@ def reconcile_untracked_exits():
             continue
 
         entry_price = None
+        buy_dt      = None
         try:
             buy_orders = [o for o in orders
                          if getattr(o, "symbol", None) == symbol and getattr(o, "side", None) == "buy"
@@ -360,6 +428,7 @@ def reconcile_untracked_exits():
             if buy_orders:
                 buy_orders.sort(key=lambda o: o.filled_at)
                 entry_price = float(buy_orders[-1].filled_avg_price)
+                buy_dt      = _parse_alpaca_ts(buy_orders[-1].filled_at)
         except Exception:
             pass
 
@@ -371,6 +440,25 @@ def reconcile_untracked_exits():
         order_type = getattr(sell_order, "type", "unknown")
         reason = "BROKER_STOP_FILL" if order_type == "stop" else "RECONCILED_UNTRACKED"
 
+        qty = None
+        try:
+            qty = float(sell_order.filled_qty)
+        except Exception:
+            pass
+
+        hold_minutes = None
+        if sell_dt and buy_dt:
+            hold_minutes = (sell_dt - buy_dt).total_seconds() / 60
+
+        # Entry context only attaches if it was captured for THIS entry (same calendar day
+        # as the buy fill) — never a stale snapshot from an earlier trade in the same symbol.
+        ctx = entry_context.get(symbol)
+        if ctx and buy_dt:
+            if ctx.get("entry_date") != buy_dt.astimezone().date().isoformat():
+                ctx = None
+        else:
+            ctx = None
+
         log_mae_mfe(
             symbol=symbol,
             entry_price=entry_price,
@@ -378,12 +466,20 @@ def reconcile_untracked_exits():
             high_price=max(entry_price, exit_price),   # best-effort — see docstring
             exit_price=exit_price,
             exit_reason=reason,
+            qty=qty,
+            entry_ctx=ctx,
+            exit_dt=sell_local,
+            hold_minutes=hold_minutes,
         )
+        logged_keys.add((symbol, exit_date))
+        if ctx:
+            entry_context.pop(symbol, None)
         reconciled += 1
 
     if reconciled:
         print(f"🔍 RECONCILIATION: Backfilled {reconciled} previously untracked exit(s) "
               f"into the record book.")
+        save_position_state()
     else:
         print("🔍 RECONCILIATION: All closed positions already accounted for — record book is current.")
 
@@ -463,6 +559,21 @@ def build_win_loss_summary():
     lines.append(f"   Profit factor: "
                  f"{f'{profit_factor:.2f}' if profit_factor is not None else 'N/A (no losses yet)'}")
 
+    # Dollar view (new Dec 5 2026) — percentages ignore position size, dollars don't.
+    # Only trades logged since dollar tracking began carry pnl_dollars.
+    dollar_trades = [e for e in log if e.get("pnl_dollars") is not None]
+    if dollar_trades:
+        d_wins   = [e["pnl_dollars"] for e in dollar_trades if e["pnl_dollars"] > 0]
+        d_losses = [e["pnl_dollars"] for e in dollar_trades if e["pnl_dollars"] <= 0]
+        d_net    = sum(e["pnl_dollars"] for e in dollar_trades)
+        d_gross_l = abs(sum(d_losses))
+        d_pf     = f"{sum(d_wins) / d_gross_l:.2f}" if d_gross_l > 0 else "N/A"
+        d_avg_w  = _money(sum(d_wins) / len(d_wins)) if d_wins else "n/a"
+        d_avg_l  = _money(sum(d_losses) / len(d_losses)) if d_losses else "n/a"
+        lines.append(f"   💵 Dollar P&L since tracking began ({len(dollar_trades)} trades): "
+                     f"net {_money(d_net)} | avg winner {d_avg_w} | avg loser {d_avg_l} | "
+                     f"$ profit factor {d_pf}")
+
     def _breakdown(label, trades):
         if not trades:
             return f"   {label} closed via: none yet"
@@ -477,6 +588,48 @@ def build_win_loss_summary():
     lines.append(_breakdown("Losers", losers))
 
     return "\n".join(lines)
+
+
+def build_entry_context_summary():
+    """Do hard-stop exits cluster on weak-open days? Groups trades by the NQ futures move
+    at entry, and shows how fast hard stops hit. Only counts trades logged since entry
+    context tracking began (older records lack it), so counts start small — read them as
+    'not enough data yet' until each bucket has a few dozen trades."""
+    try:
+        with open(MAE_MFE_LOG_FILE, "r") as f:
+            log = json.load(f)
+    except Exception:
+        return None
+
+    lines = []
+    ctx_trades = [e for e in log if e.get("nq_futures_pct") is not None]
+    if ctx_trades:
+        buckets = [
+            ("NQ down more than 0.5%", lambda v: v <= -0.5),
+            ("NQ within +/-0.5%",      lambda v: -0.5 < v < 0.5),
+            ("NQ up 0.5% or more",     lambda v: v >= 0.5),
+        ]
+        lines.append(f"📊 ENTRY CONTEXT ({len(ctx_trades)} trades with NQ futures logged at entry):")
+        for label, test in buckets:
+            group = [e for e in ctx_trades if test(e["nq_futures_pct"])]
+            if not group:
+                continue
+            wins  = sum(1 for e in group if e.get("pnl_pct", 0.0) > 0)
+            stops = sum(1 for e in group if e.get("exit_reason") in ("BROKER_STOP_FILL", "STOP_LOSS"))
+            avg   = sum(e.get("pnl_pct", 0.0) for e in group) / len(group)
+            lines.append(f"   {label:<24} {len(group):>3} trades | wins {wins}/{len(group)} | "
+                         f"hard stops {stops} | avg P&L {avg:+.2f}%")
+
+    timed_stops = [e for e in log
+                   if e.get("exit_reason") in ("BROKER_STOP_FILL", "STOP_LOSS")
+                   and e.get("hold_minutes") is not None]
+    if timed_stops:
+        quick = sum(1 for e in timed_stops if e["hold_minutes"] <= 60)
+        avg_h = sum(e["hold_minutes"] for e in timed_stops) / len(timed_stops)
+        lines.append(f"   Hard-stop exits with timing logged: {len(timed_stops)} | "
+                     f"within 60 min of entry: {quick} | avg time held: {avg_h:.0f} min")
+
+    return "\n".join(lines) if lines else None
 
 
 def append_daily_record(text):
@@ -502,6 +655,20 @@ def get_vix():
         return float(vix_data["Close"].iloc[-1])
     except Exception as e:
         print(f"⚠️ Could not fetch VIX: {e}")
+        return None
+
+
+def get_nq_futures_pct():
+    """Nasdaq futures % change vs the prior close, for the record book only — it does not
+    gate or change any trade. Fetched independently of research_agent, so it can differ a
+    little from the NQ figure that module prints. Returns None on any failure."""
+    try:
+        closes = yf.Ticker("NQ=F").history(period="5d", interval="1d")["Close"].dropna()
+        if len(closes) < 2:
+            return None
+        return round(float((closes.iloc[-1] - closes.iloc[-2]) / closes.iloc[-2] * 100), 2)
+    except Exception as e:
+        print(f"⚠️ Could not fetch NQ futures: {e}")
         return None
 
 
@@ -607,6 +774,25 @@ def position_exists_in_alpaca(symbol):
         return False
 
 
+def wait_for_fills(symbols, timeout=FILL_WAIT_TIMEOUT_SECONDS, interval=FILL_WAIT_POLL_SECONDS):
+    """Polls Alpaca until each symbol shows up as an open position or the timeout passes.
+    Returns (filled, pending). Replaces a flat 3-second sleep: market orders at the open
+    often hadn't registered as positions yet, which made the sync drop the symbol from
+    monitoring and printed a false 'possible fill failure' (seen live on Dec 4, ANT)."""
+    pending  = list(symbols)
+    filled   = []
+    deadline = time.time() + timeout
+    while pending:
+        for s in list(pending):
+            if position_exists_in_alpaca(s):
+                filled.append(s)
+                pending.remove(s)
+        if not pending or time.time() >= deadline:
+            break
+        time.sleep(interval)
+    return filled, pending
+
+
 def sync_positions_from_alpaca():
     global todays_symbols
     try:
@@ -708,6 +894,10 @@ def run_morning_session():
 
     risk_mult = get_risk_multiplier() * vix_risk_mult
 
+    nq_pct = get_nq_futures_pct()   # record-keeping only — logged with each new entry
+    print(f"📉 NQ futures vs prior close (for the record book): "
+          f"{f'{nq_pct:+.2f}%' if nq_pct is not None else 'unavailable'}")
+
     cached_stops, cached_ceilings = load_calibration_cache()
     if cached_stops:
         trailing_stops.update(cached_stops)
@@ -788,6 +978,18 @@ def run_morning_session():
     for symbol in new_symbols:
         entry_times[symbol] = now
         entry_dates[symbol] = now.date()
+        try:
+            conviction = float(conviction_scores.get(symbol)) if conviction_scores.get(symbol) is not None else None
+        except Exception:
+            conviction = None
+        entry_context[symbol] = {
+            "entry_time":     now.isoformat(),
+            "entry_date":     now.date().isoformat(),
+            "nq_futures_pct": nq_pct,
+            "vix":            vix,
+            "conviction":     conviction,
+        }
+    save_position_state()
 
     # Options layer — only runs when ENABLE_OPTIONS = True
     if ENABLE_OPTIONS and new_symbols:
@@ -808,7 +1010,7 @@ def run_morning_session():
         except Exception as e:
             print(f"⚠️ OPTIONS: Skipping — {e}")
 
-    time.sleep(3)
+    filled_symbols, pending_symbols = wait_for_fills(new_symbols)
     sync_positions_from_alpaca()
 
     # ---- SHORTS (dormant, ENABLE_SHORTS=False) ----
@@ -834,11 +1036,11 @@ def run_morning_session():
 
     print("\n🔍 STEP 3b: VERIFYING FILLS...")
     for symbol in new_symbols:
-        if position_exists_in_alpaca(symbol):
+        if symbol in filled_symbols:
             print(f"✅ Confirmed: {symbol} position exists in Alpaca")
         else:
-            print(f"❌ WARNING: {symbol} order submitted but no position found in Alpaca "
-                  f"— possible fill failure, check Alpaca dashboard")
+            print(f"❌ WARNING: {symbol} order submitted but no position found in Alpaca after "
+                  f"{FILL_WAIT_TIMEOUT_SECONDS}s — possible fill failure, check Alpaca dashboard")
 
     print("\n👁️ STEP 4: MONITORING POSITIONS...")
     for symbol in todays_symbols:
@@ -893,13 +1095,16 @@ def run_closing_check():
 
     exit_summary     = build_exit_reason_summary()
     win_loss_summary = build_win_loss_summary()
+    context_summary  = build_entry_context_summary()
 
     if exit_summary:
         print(f"\n{exit_summary}")
     if win_loss_summary:
         print(f"\n{win_loss_summary}")
+    if context_summary:
+        print(f"\n{context_summary}")
 
-    record_parts = [t for t in (exit_summary, win_loss_summary) if t]
+    record_parts = [t for t in (exit_summary, win_loss_summary, context_summary) if t]
     if record_parts:
         append_daily_record("\n\n".join(record_parts))
 
@@ -1006,9 +1211,22 @@ def check_position(symbol, at_close=False):
           f"{conviction_label}{grace_label}")
 
     def _exit(reason_label):
-        if not position_exists_in_alpaca(symbol):
+        # Same "does it still exist" check as before, but keeps the position object so the
+        # share count is available for dollar P&L (read BEFORE the position is closed).
+        qty = None
+        try:
+            pos = api.get_position(symbol)
+            still_open = True
+        except Exception:
+            pos, still_open = None, False
+
+        if not still_open:
             print(f"ℹ️ {symbol} already closed in Alpaca — skipping exit call")
         else:
+            try:
+                qty = float(pos.qty)
+            except Exception:
+                qty = None
             exit_trade(symbol)
 
         log_mae_mfe(
@@ -1018,6 +1236,8 @@ def check_position(symbol, at_close=False):
             high_price=peak_price,
             exit_price=current_price,
             exit_reason=reason_label,
+            qty=qty,
+            entry_ctx=entry_context.get(symbol),
         )
 
         if symbol in todays_symbols:
@@ -1030,6 +1250,7 @@ def check_position(symbol, at_close=False):
         entry_dates.pop(symbol, None)
         high_water_marks.pop(symbol, None)
         low_water_marks.pop(symbol, None)
+        entry_context.pop(symbol, None)
 
         if symbol not in yesterdays_exits:
             yesterdays_exits.append(symbol)
