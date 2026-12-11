@@ -376,15 +376,17 @@ def get_multi_timeframe_momentum(symbol):
 
 
 def get_nq_futures():
-    """Nasdaq futures (NQ=F) direction going into the open — a leading indicator for
-    market direction. yfinance continuous-futures data can be noisy/gappy; treat this
-    as a directional signal, not a precise number."""
+    """Nasdaq futures (NQ=F) % change vs the prior session's close — a leading indicator
+    for market direction going into the open. Uses the same daily-close math as
+    scheduler.get_nq_futures_pct(), so the decision and the record book agree.
+    (The old version compared against the first 15-min bar of a 2-day window, which
+    measured ~1.5 days of movement and could even flip sign vs the record book.)"""
     try:
-        hist = yf.Ticker("NQ=F").history(period="2d", interval="15m")
-        if hist.empty or len(hist) < 2:
+        closes = yf.Ticker("NQ=F").history(period="5d", interval="1d")["Close"].dropna()
+        if len(closes) < 2:
             return None, "NQ futures data unavailable"
-        current = hist["Close"].iloc[-1]
-        reference = hist["Close"].iloc[0]
+        current = closes.iloc[-1]      # today's session so far (futures trade overnight)
+        reference = closes.iloc[-2]    # prior session's close
         pct = ((current - reference) / reference) * 100
 
         if pct <= NQ_STRONG_NEGATIVE_PCT:
