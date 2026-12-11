@@ -1227,7 +1227,15 @@ def check_position(symbol, at_close=False):
                 qty = float(pos.qty)
             except Exception:
                 qty = None
-            exit_trade(symbol)
+            # exit_trade() now reports whether the shares are actually gone. On Dec 11 a
+            # failed MOD sale was still logged as a TIME_LIMIT exit and its tracking wiped,
+            # so the record book showed a trade that never closed. If the exit failed,
+            # exit_agent has already put the broker stop back — keep every bit of state
+            # and let the next 5-min check try again.
+            if not exit_trade(symbol):
+                print(f"⚠️ {symbol} exit ({reason_label}) did not complete — still holding, "
+                      f"state kept, will retry next check")
+                return
 
         log_mae_mfe(
             symbol=symbol,
