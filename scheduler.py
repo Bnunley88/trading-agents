@@ -1186,7 +1186,12 @@ def run_midday_scan():
 
     top_symbols       = research_result.get("symbols", []) or []
     conviction_scores = research_result.get("conviction_scores", {}) or {}
-    picks = [s for s in top_symbols if s not in existing_symbols][:slots]
+    # yesterdays_exits holds what was sold TODAY (reset each morning) — don't buy back a
+    # stock the bot just got out of a couple of hours ago.
+    sold_today = set(yesterdays_exits)
+    if sold_today:
+        print(f"   Skipping stocks sold earlier today: {sorted(sold_today)}")
+    picks = [s for s in top_symbols if s not in existing_symbols and s not in sold_today][:slots]
 
     if not live:
         prices = {}
