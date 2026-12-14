@@ -54,7 +54,7 @@ def _pair_trades(fills):
         sym  = f.symbol
         qty  = float(f.qty)
         px   = float(f.price)
-        t    = str(f.transaction_time)
+        t    = str(f.transaction_time).replace(" ", "T")   # RFC3339, usable as an API date
         sign = 1 if f.side == "buy" else -1
         p    = pos[sym]
 
