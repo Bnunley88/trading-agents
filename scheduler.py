@@ -385,6 +385,9 @@ def log_mae_mfe(symbol, entry_price, low_price, high_price, exit_price, exit_rea
                 record["vix_at_entry"] = round(float(entry_ctx["vix"]), 1)
             if entry_ctx.get("conviction") is not None:
                 record["conviction"] = round(float(entry_ctx["conviction"]), 2)
+            # Dec 14 2026: morning vs midday buy, and long vs short — read by weekly_review.py
+            record["session"] = entry_ctx.get("session", "morning")
+        record["side"] = (entry_ctx or {}).get("side", "long")
 
         log.append(record)
 
@@ -1509,8 +1512,32 @@ def check_position(symbol, at_close=False):
     save_position_state()
 
 
+# ---- WEEKLY REVIEW (Dec 14 2026) ----
+# Read-only report, Fridays after the close. Printed into the Railway logs (where Claude
+# reads it in a session) and appended to weekly_review.log on the data volume.
+WEEKLY_REVIEW_FILE = os.path.join(DATA_DIR, "weekly_review.log")
+WEEKLY_REVIEW_TIME = os.getenv("WEEKLY_REVIEW_TIME", "15:15")   # Central, after the 3:00 close
+
+
+def run_weekly_review():
+    try:
+        from weekly_review import build_weekly_review
+        report = build_weekly_review(api, MAE_MFE_LOG_FILE)
+    except Exception as e:
+        print(f"⚠️ WEEKLY REVIEW failed: {e}")
+        return
+    print("\n" + report)
+    try:
+        with open(WEEKLY_REVIEW_FILE, "a") as f:
+            f.write(report + "\n\n")
+    except Exception as e:
+        print(f"⚠️ WEEKLY REVIEW: could not save to {WEEKLY_REVIEW_FILE}: {e}")
+
+
 # ---- SCHEDULE ----
 load_position_state()
+
+schedule.every().friday.at(WEEKLY_REVIEW_TIME).do(run_weekly_review)
 
 for day in ["monday", "tuesday", "wednesday", "thursday", "friday"]:
     getattr(schedule.every(), day).at("08:35").do(run_morning_session)
