@@ -986,8 +986,13 @@ def run_morning_session():
     print(f"Already holding: {existing_symbols}")
     print(f"New trades today: {new_symbols}")
     conviction_scores = research_result.get("conviction_scores", {})
-    execute_trades(new_symbols, conviction_scores=conviction_scores,
-                   risk_multiplier=risk_mult)
+    placed = execute_trades(new_symbols, conviction_scores=conviction_scores,
+                            risk_multiplier=risk_mult) or []
+    skipped = [s for s in new_symbols if s not in placed]
+    if skipped:
+        print(f"⏭️ Not bought (exposure cap / too pricey for allocation): {skipped}")
+    new_symbols    = placed
+    todays_symbols = existing_symbols + new_symbols
 
     now = datetime.now()
     for symbol in new_symbols:
@@ -1062,6 +1067,126 @@ def run_morning_session():
         check_position(symbol)
 
     print("\n✅ MORNING SESSION COMPLETE!")
+
+
+# ---- MIDDAY SECOND LOOK (Dec 14 2026) ----
+# One more research pass around lunch, Mon-Thu, only if there's an open slot and room
+# under the exposure cap. Same research, same filters — if nothing qualifies, it buys
+# nothing. Railway variable MIDDAY_SCAN_MODE:
+#   "shadow" (default) — log what it WOULD buy to midday_shadow_log.json, place no orders
+#   "live"             — actually buy, exactly like the morning session
+#   "off"              — don't run at all
+MIDDAY_SCAN_MODE = os.getenv("MIDDAY_SCAN_MODE", "shadow").strip().lower()
+MIDDAY_SCAN_TIME = os.getenv("MIDDAY_SCAN_TIME", "11:30")   # Central
+MIDDAY_SHADOW_LOG_FILE = os.path.join(DATA_DIR, "midday_shadow_log.json")
+
+
+def _append_midday_shadow(entry):
+    try:
+        try:
+            with open(MIDDAY_SHADOW_LOG_FILE) as f:
+                log = json.load(f)
+        except Exception:
+            log = []
+        log.append(entry)
+        with open(MIDDAY_SHADOW_LOG_FILE, "w") as f:
+            json.dump(log, f, indent=2, default=str)
+    except Exception as e:
+        print(f"⚠️ MIDDAY: could not write shadow log: {e}")
+
+
+def run_midday_scan():
+    global todays_symbols
+    if MIDDAY_SCAN_MODE not in ("shadow", "live"):
+        return
+    if not is_market_hours():
+        return
+    if NO_FRIDAY_BUYS and datetime.now().weekday() == 4:
+        return
+
+    live = MIDDAY_SCAN_MODE == "live"
+    print(f"\n🍔 MIDDAY SECOND LOOK ({'LIVE' if live else 'SHADOW — no orders'}) - "
+          f"{datetime.now().strftime('%H:%M')}")
+    print("=" * 50)
+
+    try:
+        existing_symbols = [p.symbol for p in api.list_positions()]
+    except Exception as e:
+        print(f"⚠️ MIDDAY: could not read positions ({e}) — skipping.")
+        return
+
+    slots = MAX_POSITIONS - len(existing_symbols)
+    if slots <= 0:
+        print("⏭️ MIDDAY: no open slots — skipping.")
+        return
+    if is_daily_loss_limit_hit():
+        print("⏭️ MIDDAY: daily loss limit hit — skipping.")
+        return
+
+    vix = get_vix()
+    if vix is not None and vix > VIX_EXTREME_THRESHOLD:
+        print(f"⏭️ MIDDAY: VIX extreme ({vix:.1f}) — skipping.")
+        return
+    vix_mult  = VIX_RISK_MULTIPLIER if (vix is not None and vix > VIX_ELEVATED_THRESHOLD) else 1.0
+    risk_mult = get_risk_multiplier() * vix_mult
+
+    try:
+        research_result = research_stocks(previously_held=[])
+    except Exception as e:
+        print(f"⚠️ MIDDAY: research failed ({e}) — skipping.")
+        return
+
+    top_symbols       = research_result.get("symbols", []) or []
+    conviction_scores = research_result.get("conviction_scores", {}) or {}
+    picks = [s for s in top_symbols if s not in existing_symbols][:slots]
+
+    if not live:
+        prices = {}
+        for s in picks:
+            try:
+                prices[s] = float(api.get_latest_trade(s).price)
+            except Exception:
+                prices[s] = None
+        _append_midday_shadow({
+            "time":        datetime.now().isoformat(),
+            "held":        existing_symbols,
+            "regime":      research_result.get("market_regime"),
+            "would_buy":   picks,
+            "prices":      prices,
+            "conviction":  {s: conviction_scores.get(s) for s in picks},
+            "vix":         vix,
+        })
+        print(f"👻 MIDDAY SHADOW: would buy {picks if picks else 'nothing'} — logged, no orders placed.")
+        return
+
+    if not picks:
+        print("🛑 MIDDAY: no qualifying picks — sitting tight.")
+        return
+
+    trailing_stops.update(research_result.get("trailing_stops", {}))
+    profit_ceilings.update(research_result.get("profit_ceilings", {}))
+    nq_pct = get_nq_futures_pct()
+    placed = execute_trades(picks, conviction_scores=conviction_scores,
+                            risk_multiplier=risk_mult) or []
+    now = datetime.now()
+    for symbol in placed:
+        entry_times[symbol] = now
+        entry_dates[symbol] = now.date()
+        c = conviction_scores.get(symbol)
+        entry_context[symbol] = {
+            "entry_time":     now.isoformat(),
+            "entry_date":     now.date().isoformat(),
+            "nq_futures_pct": nq_pct,
+            "vix":            vix,
+            "conviction":     float(c) if c is not None else None,
+            "session":        "midday",
+        }
+    save_position_state()
+    if placed:
+        wait_for_fills(placed)
+        sync_positions_from_alpaca()
+        todays_symbols = list(dict.fromkeys(list(todays_symbols) + placed))
+    print(f"✅ MIDDAY COMPLETE — bought: {placed if placed else 'nothing'}")
 
 
 def run_intraday_check():
@@ -1325,6 +1450,9 @@ for day in ["monday", "tuesday", "wednesday", "thursday", "friday"]:
 for day in ["monday", "tuesday", "wednesday", "thursday", "friday"]:
     getattr(schedule.every(), day).at("14:45").do(run_closing_check)
 
+for day in ["monday", "tuesday", "wednesday", "thursday"]:
+    getattr(schedule.every(), day).at(MIDDAY_SCAN_TIME).do(run_midday_scan)
+
 schedule.every(5).minutes.do(run_intraday_check)
 
 print("⏰ SCHEDULER RUNNING")
@@ -1339,6 +1467,7 @@ print(f"💰 Profit Ceiling: per-stock calibrated from MFE (fallback: +{HARD_PRO
 print(f"⏱️  Time limit: {TIME_LIMIT_TRADING_DAYS}+ trading days under {TIME_LIMIT_PNL_THRESHOLD}% P&L -> exit")
 print(f"📅 Friday close rule: under {FRIDAY_CLOSE_PNL_THRESHOLD}% P&L at Friday close -> exit")
 print(f"🚫 Friday buys: {'OFF (no new buys on Fridays)' if NO_FRIDAY_BUYS else 'ON'}")
+print(f"🍔 Midday second look: {MIDDAY_SCAN_TIME} Central Mon-Thu — mode: {MIDDAY_SCAN_MODE.upper()}")
 print(f"🌪️  VIX check: >{VIX_ELEVATED_THRESHOLD} reduces size to {VIX_RISK_MULTIPLIER*100:.0f}%, "
       f">{VIX_EXTREME_THRESHOLD} sits out entirely")
 print(f"🛑 Daily loss limit: -{DAILY_LOSS_LIMIT_PCT}% (pauses new trades if hit)")

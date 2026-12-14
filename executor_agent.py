@@ -12,9 +12,23 @@ api = tradeapi.REST(
 )
 
 # ---- POSITION SIZING CONSTANTS ----
-TOTAL_RISK_PCT  = 0.06   # total capital at risk across all 3 positions (6%)
-MIN_RISK_PCT    = 0.005  # floor: never allocate less than 0.5% to any single pick
-MAX_RISK_PCT    = 0.035  # ceiling: never allocate more than 3.5% to any single pick
+# Dec 14 2026: these percentages are DOLLARS INVESTED (share of portfolio value put into
+# the stock), not dollars at risk — get_position_size() has always done
+# shares = portfolio * pct / price. The old 6% total meant only ~6% of the account was
+# ever working. Ben's call: 20-30% of the account working across ALL open positions.
+# TOTAL_INVEST_PCT is a cap on total long exposure (existing positions count against it),
+# settable from Railway (e.g. TOTAL_INVEST_PCT=0.30) without touching code.
+def _env_pct(name, default, lo, hi):
+    try:
+        v = float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        v = default
+    return min(max(v, lo), hi)
+
+TOTAL_INVEST_PCT = _env_pct("TOTAL_INVEST_PCT", 0.25, 0.05, 1.0)  # max share of account in longs at once
+MIN_RISK_PCT     = 0.02   # floor per pick (2% of account; ~$200 on $10K) — below this, skip the pick
+MAX_RISK_PCT     = 0.10   # ceiling per pick (10% of account; ~$1,000 on $10K)
+TOTAL_RISK_PCT   = TOTAL_INVEST_PCT   # old name, kept so nothing importing it breaks
 
 # ---- BROKER-LEVEL STOP-LOSS (new) ----
 # Kept in sync manually with scheduler.py's STOP_LOSS_PCT — this is the exchange-level
@@ -63,8 +77,8 @@ def _clamp_allocations(raw, effective_min, effective_max):
     return clamped
 
 
-def compute_conviction_weights(symbols, conviction_scores, risk_multiplier=1.0):
-    effective_total = TOTAL_RISK_PCT * risk_multiplier
+def compute_conviction_weights(symbols, conviction_scores, risk_multiplier=1.0, total_override=None):
+    effective_total = total_override if total_override is not None else TOTAL_RISK_PCT * risk_multiplier
     effective_min   = MIN_RISK_PCT   * risk_multiplier
     effective_max   = MAX_RISK_PCT   * risk_multiplier
 
@@ -102,17 +116,18 @@ def get_position_size(symbol, risk_pct):
         quote           = api.get_latest_trade(symbol)
         price           = float(quote.price)
         shares          = int(risk_amount / price)
-        shares          = max(1, shares)
+        # No more max(1, shares): a stock too pricey to buy at its allocation gets skipped
+        # instead of forced into a 1-share position (Dec 14 2026).
 
         print(f"💼 Portfolio Value : ${portfolio_value:,.2f}")
-        print(f"⚠️  Risk Allocation : {risk_pct*100:.2f}% = ${risk_amount:,.2f}")
+        print(f"💵 Allocation      : {risk_pct*100:.2f}% = ${risk_amount:,.2f}")
         print(f"💲 {symbol} Price  : ${price:,.2f}")
         print(f"📦 Shares to Buy  : {shares}")
         return shares, price
 
     except Exception as e:
-        print(f"Position sizing error for {symbol}: {e}, defaulting to 1 share")
-        return 1, None
+        print(f"Position sizing error for {symbol}: {e} — skipping (no blind 1-share buy)")
+        return 0, None
 
 
 def execute_trade(symbol, shares=None, risk_pct=None):
@@ -129,6 +144,11 @@ def execute_trade(symbol, shares=None, risk_pct=None):
                 price = float(quote.price)
             except Exception as e:
                 print(f"⚠️ EXECUTOR AGENT: Could not fetch price for {symbol} to size stop-loss: {e}")
+
+        if not shares or shares < 1:
+            print(f"⏭️ EXECUTOR AGENT: Skipping {symbol} — allocation too small for even 1 share "
+                  f"(or sizing failed).")
+            return None
 
         stop_price = round(price * (1 - STOP_LOSS_PCT / 100), 2) if price else None
 
@@ -185,25 +205,70 @@ def execute_trade(symbol, shares=None, risk_pct=None):
         return None
 
 
+def get_current_long_exposure():
+    """Share of portfolio value already sitting in long positions (0.0-1.0)."""
+    try:
+        account = api.get_account()
+        pv  = float(account.portfolio_value)
+        lmv = float(account.long_market_value)
+        return (lmv / pv) if pv > 0 else 0.0
+    except Exception as e:
+        print(f"⚠️ EXECUTOR AGENT: Could not read current exposure ({e}) — assuming 0%")
+        return 0.0
+
+
 def execute_trades(symbols, conviction_scores=None, risk_multiplier=1.0):
+    """Places conviction-weighted buys. Returns the list of symbols that actually got an
+    order submitted (skipped/failed ones are left out)."""
     if not symbols:
         print("EXECUTOR AGENT: No symbols to trade.")
-        return
+        return []
 
-    weights = compute_conviction_weights(symbols, conviction_scores or {},
-                                         risk_multiplier=risk_multiplier)
+    conviction_scores = conviction_scores or {}
+    effective_min = MIN_RISK_PCT * risk_multiplier
 
-    cooloff_label = f" [COOL-OFF: {risk_multiplier*100:.0f}% sizing]" if risk_multiplier < 1.0 else ""
+    # Total cap counts what's already held, so the account never has more than
+    # TOTAL_INVEST_PCT working at once, no matter how many days of buys stack up.
+    already  = get_current_long_exposure()
+    budget   = max(0.0, TOTAL_INVEST_PCT * risk_multiplier - already)
+    print(f"\n💼 Exposure cap: {TOTAL_INVEST_PCT*risk_multiplier*100:.1f}% of account | "
+          f"already invested: {already*100:.1f}% | room for new buys: {budget*100:.1f}%")
+
+    if budget < effective_min:
+        print(f"⏭️ EXECUTOR AGENT: Under {effective_min*100:.1f}% room left under the cap — no new buys.")
+        return []
+
+    # If the room can't give every pick at least the minimum, keep only the
+    # highest-conviction picks that fit.
+    ranked = sorted(symbols, key=lambda s: conviction_scores.get(s, 0.0), reverse=True)
+    max_picks = max(1, int(budget / effective_min + 1e-9))
+    if len(ranked) > max_picks:
+        print(f"✂️ Room for only {max_picks} pick(s) at the {effective_min*100:.1f}% minimum — "
+              f"dropping: {ranked[max_picks:]}")
+        ranked = ranked[:max_picks]
+
+    weights = compute_conviction_weights(ranked, conviction_scores,
+                                         risk_multiplier=risk_multiplier,
+                                         total_override=budget)
+    # Never let clamping push the day's total over the room that's left.
+    wsum = sum(weights.values())
+    if wsum > budget and wsum > 0:
+        weights = {s: w * budget / wsum for s, w in weights.items()}
+
+    cooloff_label = f" [COOL-OFF/VIX: {risk_multiplier*100:.0f}% sizing]" if risk_multiplier < 1.0 else ""
     print(f"\n📊 CONVICTION-WEIGHTED ALLOCATION{cooloff_label}:")
-    print(f"   Total risk budget: {TOTAL_RISK_PCT * risk_multiplier * 100:.1f}% of portfolio")
-    for s in symbols:
-        score = conviction_scores.get(s, 0.0) if conviction_scores else 0.0
+    print(f"   Budget for today's picks: {budget*100:.1f}% of portfolio")
+    for s in ranked:
+        score = conviction_scores.get(s, 0.0)
         print(f"   {s}: {weights[s]*100:.2f}% allocation  "
               f"(backtest avg P&L: {score:+.2f}%)")
 
-    for symbol in symbols:
+    placed = []
+    for symbol in ranked:
         print(f"\n⚡ Executing: {symbol}")
-        execute_trade(symbol, risk_pct=weights[symbol])
+        if execute_trade(symbol, risk_pct=weights[symbol]) is not None:
+            placed.append(symbol)
+    return placed
 
 
 if __name__ == "__main__":
