@@ -110,6 +110,54 @@ FRIDAY_CLOSE_PNL_THRESHOLD = 0.5  # % P&L below which a position gets closed bef
 # Railway variable NO_FRIDAY_BUYS=false turns this off without touching code.
 NO_FRIDAY_BUYS = os.getenv("NO_FRIDAY_BUYS", "true").strip().lower() not in ("false", "0", "no", "off")
 
+# ---- PROFIT LOCK (Dec 14 2026) ----
+# Once a trade has been up PROFIT_LOCK_TRIGGER_PCT at its peak, it can no longer close
+# below +PROFIT_LOCK_STOP_PCT. Backtested on all 121 paper trades since July (5-min bars):
+# +4%/+2% added ~$400 (as-traded total ~$350), helped 9 trades, hurt 2. It never caps a
+# winner — it only raises the floor. The broker-level stop is raised to the lock level too,
+# so a fast drop between 5-min checks is still caught. All three settable from Railway.
+def _env_float(name, default):
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+PROFIT_LOCK_ENABLED     = os.getenv("PROFIT_LOCK_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+PROFIT_LOCK_TRIGGER_PCT = _env_float("PROFIT_LOCK_TRIGGER_PCT", 4.0)
+PROFIT_LOCK_STOP_PCT    = _env_float("PROFIT_LOCK_STOP_PCT", 2.0)
+
+
+def raise_broker_stop_to(symbol, stop_price):
+    """Moves the open broker stop for this symbol UP to stop_price (never down).
+    Returns True if a stop is at or above stop_price afterwards."""
+    stop_price = round(stop_price, 2)
+    try:
+        orders = api.list_orders(status="open", symbols=[symbol])
+    except Exception as e:
+        print(f"⚠️ PROFIT LOCK: could not list orders for {symbol} ({e})")
+        return False
+    stops = []
+    for o in orders:
+        for leg in [o] + list(getattr(o, "legs", None) or []):
+            if (leg.side == "sell" and leg.type in ("stop", "stop_limit") and leg.stop_price
+                    and leg.status not in ("filled", "canceled", "expired", "rejected")):
+                stops.append(leg)
+    if not stops:
+        return False
+    ok = True
+    for leg in stops:
+        if float(leg.stop_price) >= stop_price - 0.005:
+            continue
+        try:
+            api.replace_order(leg.id, stop_price=str(stop_price))
+            print(f"🔒 PROFIT LOCK: broker stop on {symbol} raised "
+                  f"${float(leg.stop_price):.2f} -> ${stop_price:.2f}")
+        except Exception as e:
+            ok = False
+            print(f"⚠️ PROFIT LOCK: could not raise broker stop on {symbol} ({e}) — "
+                  f"the bot's own 5-min check still enforces the lock")
+    return ok
+
 # ---- VIX / VOLATILITY REGIME (new) ----
 VIX_ELEVATED_THRESHOLD = 25.0   # above this, cut new position sizes
 VIX_EXTREME_THRESHOLD  = 35.0   # above this, sit out new buys entirely
@@ -1414,6 +1462,21 @@ def check_position(symbol, at_close=False):
         print(f"🚨 STOP LOSS TRIGGERED! {symbol} {pnl:.2f}%")
         _exit("STOP_LOSS")
         return
+
+    # Profit lock — not blocked by the grace period: once a trade has really been up 4%,
+    # falling back to +2% is a real giveback, not entry noise.
+    if PROFIT_LOCK_ENABLED and entry_price > 0:
+        peak_pnl = ((peak_price - entry_price) / entry_price) * 100
+        if peak_pnl >= PROFIT_LOCK_TRIGGER_PCT:
+            lock_price = entry_price * (1 + PROFIT_LOCK_STOP_PCT / 100)
+            if pnl <= PROFIT_LOCK_STOP_PCT:
+                print(f"🔒 PROFIT LOCK TRIGGERED! {symbol} peaked +{peak_pnl:.2f}%, back to "
+                      f"{pnl:+.2f}% — taking the locked gain")
+                _exit("PROFIT_LOCK")
+                return
+            print(f"   🔒 Profit lock active (peak +{peak_pnl:.2f}%) — floor +{PROFIT_LOCK_STOP_PCT:.1f}% "
+                  f"(${lock_price:.2f})")
+            raise_broker_stop_to(symbol, lock_price)
 
     trading_days_held = count_trading_days_held(symbol)
     if trading_days_held >= TIME_LIMIT_TRADING_DAYS and pnl < TIME_LIMIT_PNL_THRESHOLD:
