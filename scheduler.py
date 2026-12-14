@@ -103,6 +103,13 @@ TIME_LIMIT_TRADING_DAYS   = 2     # exit if held this many trading days and stil
 TIME_LIMIT_PNL_THRESHOLD  = 0.5   # % P&L below which a stale position gets freed up
 FRIDAY_CLOSE_PNL_THRESHOLD = 0.5  # % P&L below which a position gets closed before the weekend
 
+# ---- NO FRIDAY BUYS (Dec 14 2026) ----
+# Backtest of every Friday buy since Aug 7: 25 trades, 5 winners, -$863 actual. Holding them
+# over the weekend instead was worse (Monday gaps through stops). Friday morning still runs
+# exits and monitoring on open positions; it just opens nothing new.
+# Railway variable NO_FRIDAY_BUYS=false turns this off without touching code.
+NO_FRIDAY_BUYS = os.getenv("NO_FRIDAY_BUYS", "true").strip().lower() not in ("false", "0", "no", "off")
+
 # ---- VIX / VOLATILITY REGIME (new) ----
 VIX_ELEVATED_THRESHOLD = 25.0   # above this, cut new position sizes
 VIX_EXTREME_THRESHOLD  = 35.0   # above this, sit out new buys entirely
@@ -860,6 +867,14 @@ def run_morning_session():
             print("\n✅ MORNING SESSION COMPLETE (no new buys — max positions reached)")
             return
 
+        if NO_FRIDAY_BUYS and datetime.now().weekday() == 4:
+            print("📅 FRIDAY — no new buys (NO_FRIDAY_BUYS rule). Managing open positions only.")
+            todays_symbols = existing_symbols
+            for symbol in todays_symbols:
+                check_position(symbol)
+            print("\n✅ MORNING SESSION COMPLETE (no new buys — Friday)")
+            return
+
     except Exception as e:
         print(f"⚠️ Could not check positions ({e}), proceeding normally.")
         existing_symbols = []
@@ -1323,6 +1338,7 @@ print(f"📉 Trailing Stop: per-stock calibrated, conviction-adjusted "
 print(f"💰 Profit Ceiling: per-stock calibrated from MFE (fallback: +{HARD_PROFIT_CEILING}%)")
 print(f"⏱️  Time limit: {TIME_LIMIT_TRADING_DAYS}+ trading days under {TIME_LIMIT_PNL_THRESHOLD}% P&L -> exit")
 print(f"📅 Friday close rule: under {FRIDAY_CLOSE_PNL_THRESHOLD}% P&L at Friday close -> exit")
+print(f"🚫 Friday buys: {'OFF (no new buys on Fridays)' if NO_FRIDAY_BUYS else 'ON'}")
 print(f"🌪️  VIX check: >{VIX_ELEVATED_THRESHOLD} reduces size to {VIX_RISK_MULTIPLIER*100:.0f}%, "
       f">{VIX_EXTREME_THRESHOLD} sits out entirely")
 print(f"🛑 Daily loss limit: -{DAILY_LOSS_LIMIT_PCT}% (pauses new trades if hit)")
