@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from research_agent import research_stocks
+from research_agent import research_stocks, run_wide_scan_shadow, WIDE_SCAN_MODE
 # analyst_agent import REMOVED (Nov 9 2026) — analyze_recommendation() called gpt-3.5-turbo,
 # which OpenAI retired. The 404 crashed every morning session right before STEP 3, so no
 # trades executed. Its output was never used in the buy decision anyway. analyst_agent.py
@@ -1548,6 +1548,15 @@ for day in ["monday", "tuesday", "wednesday", "thursday", "friday"]:
 for day in ["monday", "tuesday", "wednesday", "thursday"]:
     getattr(schedule.every(), day).at(MIDDAY_SCAN_TIME).do(run_midday_scan)
 
+# Wide-scan shadow (Dec 15 2026): runs in its own thread after the morning session so it
+# never delays real buys or blocks the 5-minute position checks. Logging only.
+def _start_wide_scan_shadow():
+    threading.Thread(target=run_wide_scan_shadow, daemon=True).start()
+
+if WIDE_SCAN_MODE == "shadow":
+    for day in ["monday", "tuesday", "wednesday", "thursday"]:
+        getattr(schedule.every(), day).at("08:50").do(_start_wide_scan_shadow)
+
 schedule.every(5).minutes.do(run_intraday_check)
 
 print("⏰ SCHEDULER RUNNING")
@@ -1563,6 +1572,8 @@ print(f"⏱️  Time limit: {TIME_LIMIT_TRADING_DAYS}+ trading days under {TIME_
 print(f"📅 Friday close rule: under {FRIDAY_CLOSE_PNL_THRESHOLD}% P&L at Friday close -> exit")
 print(f"🚫 Friday buys: {'OFF (no new buys on Fridays)' if NO_FRIDAY_BUYS else 'ON'}")
 print(f"🍔 Midday second look: {MIDDAY_SCAN_TIME} Central Mon-Thu — mode: {MIDDAY_SCAN_MODE.upper()}")
+print(f"🌐 Wide market scan: mode {WIDE_SCAN_MODE.upper()}"
+      + (" — logs what it would buy at 8:50 AM Mon-Thu, no orders" if WIDE_SCAN_MODE == "shadow" else ""))
 print(f"🌪️  VIX check: >{VIX_ELEVATED_THRESHOLD} reduces size to {VIX_RISK_MULTIPLIER*100:.0f}%, "
       f">{VIX_EXTREME_THRESHOLD} sits out entirely")
 print(f"🛑 Daily loss limit: -{DAILY_LOSS_LIMIT_PCT}% (pauses new trades if hit)")

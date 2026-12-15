@@ -5,7 +5,7 @@ import yfinance as yf
 import requests
 from openai import OpenAI
 from dotenv import load_dotenv
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from backtest import calibrate_trailing_stop, TRAILING_STOP_PCT
 
@@ -137,6 +137,203 @@ FALLBACK_WATCHLIST = [
     "BA", "CAT", "HD", "WMT", "NKE", "DIS", "DASH", "SNOW",
     "MARA", "HOOD"
 ]
+
+
+# ---- WIDE MARKET SCAN (Dec 15 2026) ----
+# The old watchlist was Alpaca's 50 most-active names, cut to ~8 by the market-cap floor,
+# plus the 12 anchors (~20 stocks total). On down days the downtrend filter alone killed
+# more than half of that, leaving 1-3 names for GPT-4o. The wide scan casts a real net:
+# every tradable US stock -> basic gates (price, dollar volume, not already 15%+ off its
+# high) -> ranked by 1-week + 1-month momentum vs SPY -> market-cap floor -> top N,
+# then the SAME filters as before. Railway variable WIDE_SCAN_MODE:
+#   off    = old most-actives list only
+#   shadow = old list trades; wide scan runs separately after the morning
+#            session and only LOGS what it would have picked (no orders)
+#   live   = (default, Ben chose live Dec 15) wide scan feeds the morning + midday research; old list is the fallback
+WIDE_SCAN_MODE           = os.getenv("WIDE_SCAN_MODE", "live").strip().lower()
+WIDE_SCAN_TOP_N          = int(os.getenv("WIDE_SCAN_TOP_N", "50"))
+WIDE_SCAN_MIN_PRICE      = 10.0
+WIDE_SCAN_MIN_DOLLAR_VOL = 50_000_000      # 20-day average daily $ volume
+WIDE_SCAN_CAP_CHECK_POOL = 150             # how many top-ranked names get a market-cap check
+WIDE_SCAN_SHADOW_LOG_FILE = os.path.join(os.getenv("DATA_DIR", "."), "wide_scan_shadow_log.json")
+WIDE_SCAN_EXCHANGES      = ("NYSE", "NASDAQ", "AMEX")   # ARCA/BATS left out — almost all ETFs
+_FUND_NAME_RE = re.compile(
+    r"\b(ETF|ETN|ETFs|Fund|ProShares|Direxion|iShares|SPDR|Invesco QQQ|Leveraged|Inverse|"
+    r"2X|3X|-1X|-2X|-3X|Bull|Bear|Daily Target|YieldMax|Defiance|GraniteShares|T-Rex)\b",
+    re.IGNORECASE)
+
+
+def _alpaca_headers():
+    return {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET_KEY}
+
+
+def _get_market_cap(symbol):
+    t = yf.Ticker(symbol)
+    try:
+        cap = t.fast_info.get("marketCap") or t.fast_info.get("market_cap")
+        if cap:
+            return float(cap)
+    except Exception:
+        pass
+    try:
+        return float(t.info.get("marketCap", 0) or 0)
+    except Exception:
+        return 0.0
+
+
+def get_wide_scan_watchlist(top_n=WIDE_SCAN_TOP_N):
+    """Scan the whole US market and return the top_n names by momentum vs SPY.
+    Returns None on any failure so the caller can fall back to the old list."""
+    try:
+        started = datetime.now()
+        base = os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets").rstrip("/")
+        if base.endswith("/v2"):
+            base = base[:-3]
+        assets = requests.get(f"{base}/v2/assets", headers=_alpaca_headers(),
+                              params={"status": "active", "asset_class": "us_equity"},
+                              timeout=30).json()
+        symbols = [a["symbol"] for a in assets
+                   if a.get("tradable") and a.get("exchange") in WIDE_SCAN_EXCHANGES
+                   and "." not in a["symbol"] and "/" not in a["symbol"]
+                   and not _FUND_NAME_RE.search(a.get("name") or "")]
+        if len(symbols) < 1000:
+            print(f"⚠️ WIDE SCAN: only {len(symbols)} tradable symbols returned — not trusting it")
+            return None
+
+        # Daily bars, ~2 months back, consolidated (SIP) feed. End 20 min ago so the free
+        # data plan's 15-minute delay rule never rejects the request.
+        end   = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        start = (datetime.now(timezone.utc) - timedelta(days=50)).strftime("%Y-%m-%d")
+        bars  = {}
+        request_syms = symbols + ["SPY"]
+        for i in range(0, len(request_syms), 1000):
+            chunk, page = request_syms[i:i + 1000], None
+            while True:
+                params = {"symbols": ",".join(chunk), "timeframe": "1Day", "start": start,
+                          "end": end, "feed": "sip", "limit": 10000, "adjustment": "all"}
+                if page:
+                    params["page_token"] = page
+                resp = requests.get("https://data.alpaca.markets/v2/stocks/bars",
+                                    headers=_alpaca_headers(), params=params, timeout=60).json()
+                if "bars" not in resp:
+                    print(f"⚠️ WIDE SCAN: bars request failed ({str(resp)[:150]})")
+                    return None
+                for sym, b in (resp.get("bars") or {}).items():
+                    bars.setdefault(sym, []).extend(b)
+                page = resp.get("next_page_token")
+                if not page:
+                    break
+
+        spy = bars.get("SPY", [])
+        if len(spy) < 22:
+            print("⚠️ WIDE SCAN: not enough SPY history — skipping")
+            return None
+        spy_5d  = spy[-1]["c"] / spy[-6]["c"] - 1
+        spy_20d = spy[-1]["c"] / spy[-21]["c"] - 1
+
+        ranked, liquid = [], 0
+        for sym in symbols:
+            b = bars.get(sym, [])
+            if len(b) < 22:
+                continue
+            close = b[-1]["c"]
+            if close < WIDE_SCAN_MIN_PRICE:
+                continue
+            avg_dollar_vol = sum(x["c"] * x["v"] for x in b[-20:]) / 20
+            if avg_dollar_vol < WIDE_SCAN_MIN_DOLLAR_VOL:
+                continue
+            liquid += 1
+            # Same math as check_downtrend(): close vs highest close of the last ~month.
+            high_close = max(x["c"] for x in b[-21:])
+            if (high_close - close) / high_close * 100 >= DOWNTREND_BLOCK_PCT:
+                continue
+            rel_5d  = (close / b[-6]["c"] - 1) - spy_5d
+            rel_20d = (close / b[-21]["c"] - 1) - spy_20d
+            ranked.append((0.5 * rel_5d + 0.5 * rel_20d, sym, rel_5d, rel_20d))
+
+        ranked.sort(reverse=True)
+        pool = ranked[:WIDE_SCAN_CAP_CHECK_POOL]
+
+        caps = {}
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(_get_market_cap, sym): sym for _, sym, _, _ in pool}
+            for f in as_completed(futs):
+                try:
+                    caps[futs[f]] = f.result()
+                except Exception:
+                    caps[futs[f]] = 0.0
+
+        picks = [r for r in pool if caps.get(r[1], 0) >= MIN_MARKET_CAP][:top_n]
+        secs = (datetime.now() - started).total_seconds()
+        print(f"🌐 WIDE SCAN: {len(symbols)} stocks scanned → {liquid} liquid → "
+              f"{len(ranked)} not in a downtrend → top {len(picks)} by momentum vs SPY "
+              f"(market cap ≥ ${MIN_MARKET_CAP/1e9:.0f}B) in {secs:.0f}s")
+        print("🌐 WIDE SCAN top 10: " + ", ".join(
+            f"{sym} (1w {r5*100:+.1f}%, 1m {r20*100:+.1f}% vs SPY)" for _, sym, r5, r20 in picks[:10]))
+        return [sym for _, sym, _, _ in picks] or None
+    except Exception as e:
+        print(f"⚠️ WIDE SCAN failed ({e}) — falling back to the most-actives list")
+        return None
+
+
+def _with_anchors(symbols):
+    combined = list(symbols)
+    for symbol in HIGH_CONVICTION_ANCHORS:
+        if symbol not in combined:
+            combined.append(symbol)
+    return combined
+
+
+def get_research_watchlist():
+    """Watchlist for the long-side research: wide scan when WIDE_SCAN_MODE=live,
+    otherwise (or if the scan fails) the original most-actives + anchors list."""
+    if WIDE_SCAN_MODE == "live":
+        wide = get_wide_scan_watchlist()
+        if wide:
+            combined = _with_anchors(wide)
+            print(f"📋 Wide-scan watchlist ({len(combined)} stocks): {combined}")
+            return combined
+    return get_dynamic_watchlist(top_n=20)
+
+
+def run_wide_scan_shadow():
+    """WIDE_SCAN_MODE=shadow only: run the full research pipeline on the wide-scan list
+    and log what it WOULD pick. Never places orders and never touches the live state."""
+    if WIDE_SCAN_MODE != "shadow":
+        return
+    print("\n👻 WIDE SCAN SHADOW — research on the wide list, logging only, no orders")
+    try:
+        wide = get_wide_scan_watchlist()
+        if not wide:
+            print("👻 WIDE SCAN SHADOW: scan returned nothing — skipped")
+            return
+        watchlist = _with_anchors(wide)
+        result = research_stocks(previously_held=[], watchlist_override=watchlist, shadow=True)
+        picks  = result.get("symbols", [])
+        entry = {
+            "date":              datetime.now().strftime("%Y-%m-%d"),
+            "time":              datetime.now().strftime("%H:%M"),
+            "pool_size":         len(watchlist),
+            "wide_scan_top":     wide,
+            "passed_filters":    result.get("passed_filters", []),
+            "would_buy":         picks,
+            "conviction_scores": result.get("conviction_scores", {}),
+        }
+        try:
+            log = []
+            if os.path.exists(WIDE_SCAN_SHADOW_LOG_FILE):
+                with open(WIDE_SCAN_SHADOW_LOG_FILE) as f:
+                    log = json.load(f)
+            log.append(entry)
+            with open(WIDE_SCAN_SHADOW_LOG_FILE, "w") as f:
+                json.dump(log[-120:], f, indent=2)
+        except Exception as e:
+            print(f"⚠️ WIDE SCAN SHADOW: could not write log ({e})")
+        print(f"👻 WIDE SCAN SHADOW: pool {len(watchlist)} → passed filters "
+              f"{len(entry['passed_filters'])} {entry['passed_filters']} → would buy "
+              f"{picks if picks else 'nothing'} — logged, no orders placed")
+    except Exception as e:
+        print(f"⚠️ WIDE SCAN SHADOW failed ({e}) — live trading unaffected")
 
 
 def get_dynamic_watchlist(top_n=20):
@@ -812,9 +1009,14 @@ def apply_sector_diversification(picks, max_same_sector=MAX_SAME_SECTOR):
     return diversified
 
 
-def research_stocks(previously_held=None):
-    print("🔍 Building blended watchlist (Alpaca screener + top 12 conviction anchors)...")
-    watchlist = get_dynamic_watchlist(top_n=20)
+def research_stocks(previously_held=None, watchlist_override=None, shadow=False):
+    # shadow=True: used only by run_wide_scan_shadow() — same research and GPT-4o call,
+    # but the alpha-decay log is not written, so the live record stays clean.
+    if watchlist_override:
+        watchlist = list(watchlist_override)
+    else:
+        print("🔍 Building blended watchlist (Alpaca screener + top 12 conviction anchors)...")
+        watchlist = get_research_watchlist()
 
     # Market regime (VWAP-primary) + NQ futures pre-market direction
     market_regime      = get_market_regime()
@@ -900,6 +1102,7 @@ def research_stocks(previously_held=None):
         print("🛑 No quality stocks found today — skipping trades.")
         return {
             "report":            "No quality stocks passed filters today.",
+            "passed_filters":    [],
             "symbols":           [],
             "trailing_stops":    {},
             "conviction_scores": {}
@@ -1022,7 +1225,8 @@ def research_stocks(previously_held=None):
         except Exception as e:
             print(f"Error fetching {symbol}: {e}")
 
-    save_alpha_decay_log(alpha_decay_log)
+    if not shadow:
+        save_alpha_decay_log(alpha_decay_log)
 
     research_data = "\n".join([r["summary"] for r in results])
 
@@ -1108,6 +1312,7 @@ TOP_PICKS:
         print("🛑 GPT-4o found no quality picks today — sitting on cash.")
         return {
             "report":            recommendation,
+            "passed_filters":    filtered_watchlist,
             "symbols":           [],
             "trailing_stops":    {},
             "conviction_scores": {}
@@ -1131,6 +1336,7 @@ TOP_PICKS:
 
     return {
         "report":            recommendation,
+        "passed_filters":    filtered_watchlist,
         "symbols":           top_picks,
         "trailing_stops":    trailing_stops,
         "profit_ceilings":   profit_ceilings,
