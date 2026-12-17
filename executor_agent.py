@@ -27,7 +27,11 @@ def _env_pct(name, default, lo, hi):
 
 TOTAL_INVEST_PCT = _env_pct("TOTAL_INVEST_PCT", 0.25, 0.05, 1.0)  # max share of account in longs at once
 MIN_RISK_PCT     = 0.02   # floor per pick (2% of account; ~$200 on $10K) — below this, skip the pick
-MAX_RISK_PCT     = 0.10   # ceiling per pick (10% of account; ~$1,000 on $10K)
+# Dec 17 2026: Ben raised the per-pick ceiling 10% -> 20%. The 50% total cap was live but
+# the account sat ~2-12% invested, because only 1-2 picks clear the filters most days and
+# each was capped at 10%. Filters stay strict; strong picks just get bigger. Settable from
+# Railway (MAX_PICK_PCT=0.20) without touching code.
+MAX_RISK_PCT     = _env_pct("MAX_PICK_PCT", 0.20, 0.02, 0.50)  # ceiling per pick (20% of account; ~$2,000 on $10K)
 TOTAL_RISK_PCT   = TOTAL_INVEST_PCT   # old name, kept so nothing importing it breaks
 
 # ---- BROKER-LEVEL STOP-LOSS (new) ----
