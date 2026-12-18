@@ -387,6 +387,9 @@ def log_mae_mfe(symbol, entry_price, low_price, high_price, exit_price, exit_rea
                 record["conviction"] = round(float(entry_ctx["conviction"]), 2)
             # Dec 14 2026: morning vs midday buy, and long vs short — read by weekly_review.py
             record["session"] = entry_ctx.get("session", "morning")
+            for k in ("run_up_2d_pct", "last_sell_price", "rebuy_premium_pct", "chase"):
+                if entry_ctx.get(k) is not None:
+                    record[k] = entry_ctx[k]
         record["side"] = (entry_ctx or {}).get("side", "long")
 
         log.append(record)
@@ -399,6 +402,57 @@ def log_mae_mfe(symbol, entry_price, low_price, high_price, exit_price, exit_rea
               f"PnL={pnl_pct:.2f}%{dollars} (reason: {exit_reason})")
     except Exception as e:
         print(f"⚠️ Could not log MAE/MFE for {symbol}: {e}")
+
+
+# Dec 17 2026: CHASE TAG (log-only — never blocks a buy). Records at entry whether the
+# stock had already run up hard before we bought it, or whether we're buying back above
+# the price we just sold it at (ALKS Dec 17: sold $67.52 Dec 16, rebought $68.55).
+# The closing report then compares how tagged vs untagged trades do, so the on-hold
+# anti-chase filter can be decided on real numbers instead of one example.
+CHASE_RUNUP_PCT        = 5.0   # >= this % gain over the 2 prior sessions counts as a chase
+CHASE_REBUY_LOOKBACK_D = 7     # a rebuy above a sell from the last N days counts as a chase
+
+def get_chase_context(symbol, entry_price=None):
+    ctx = {}
+    try:
+        if entry_price is None:
+            entry_price = float(api.get_latest_trade(symbol).price)
+        ctx["entry_price_tag"] = round(float(entry_price), 4)
+    except Exception:
+        return ctx
+    # Run-up: entry price vs the close two completed sessions ago
+    try:
+        hist = yf.Ticker(symbol).history(period="10d", interval="1d")
+        closes = hist["Close"].dropna()
+        today = datetime.now().date()
+        closes = closes[[d.date() < today for d in closes.index]]
+        if len(closes) >= 2:
+            base = float(closes.iloc[-2])
+            ctx["run_up_2d_pct"] = round((entry_price / base - 1) * 100, 2)
+    except Exception as e:
+        print(f"⚠️ Chase tag: could not get run-up for {symbol}: {e}")
+    # Rebuy above our own recent sell
+    try:
+        with open(MAE_MFE_LOG_FILE, "r") as f:
+            log = json.load(f)
+        cutoff = datetime.now() - timedelta(days=CHASE_REBUY_LOOKBACK_D)
+        recent = [e for e in log if e.get("symbol") == symbol and e.get("exit_time")
+                  and datetime.fromisoformat(e["exit_time"]).replace(tzinfo=None) >= cutoff]
+        if recent:
+            last = recent[-1]
+            sell = float(last["exit_price"])
+            ctx["last_sell_price"]   = round(sell, 4)
+            ctx["rebuy_premium_pct"] = round((entry_price / sell - 1) * 100, 2)
+    except Exception:
+        pass
+    ctx["chase"] = bool(ctx.get("run_up_2d_pct", 0) >= CHASE_RUNUP_PCT
+                        or ctx.get("rebuy_premium_pct", -1) > 0)
+    if ctx["chase"]:
+        bits = []
+        if "run_up_2d_pct" in ctx:     bits.append(f"up {ctx['run_up_2d_pct']:+.2f}% over 2 sessions")
+        if "rebuy_premium_pct" in ctx: bits.append(f"{ctx['rebuy_premium_pct']:+.2f}% vs last sell ${ctx['last_sell_price']:.2f}")
+        print(f"🏃 CHASE TAG (log only): {symbol} — " + ", ".join(bits))
+    return ctx
 
 
 RECONCILIATION_LOOKBACK_HOURS = 48   # covers weekends/holidays safely without re-scanning too far
@@ -686,6 +740,20 @@ def build_entry_context_summary():
         avg_h = sum(e["hold_minutes"] for e in timed_stops) / len(timed_stops)
         lines.append(f"   Hard-stop exits with timing logged: {len(timed_stops)} | "
                      f"within 60 min of entry: {quick} | avg time held: {avg_h:.0f} min")
+
+    tagged = [e for e in log if e.get("chase") is not None]
+    if tagged:
+        lines.append(f"🏃 CHASE TAG ({len(tagged)} trades tagged since Dec 17 — log only, not blocking):")
+        for label, flag in (("Chased (ran up / rebought higher)", True), ("Not chased", False)):
+            group = [e for e in tagged if bool(e["chase"]) == flag]
+            if not group:
+                continue
+            wins  = sum(1 for e in group if e.get("pnl_pct", 0.0) > 0)
+            stops = sum(1 for e in group if e.get("exit_reason") in ("BROKER_STOP_FILL", "STOP_LOSS"))
+            avg   = sum(e.get("pnl_pct", 0.0) for e in group) / len(group)
+            dol   = sum(e.get("pnl_dollars", 0.0) for e in group)
+            lines.append(f"   {label:<34} {len(group):>3} trades | wins {wins}/{len(group)} | "
+                         f"hard stops {stops} | avg P&L {avg:+.2f}% | total {_money(dol)}")
 
     return "\n".join(lines) if lines else None
 
@@ -1060,6 +1128,7 @@ def run_morning_session():
             "vix":            vix,
             "conviction":     conviction,
         }
+        entry_context[symbol].update(get_chase_context(symbol))
     save_position_state()
 
     # Options layer — only runs when ENABLE_OPTIONS = True
@@ -1237,6 +1306,7 @@ def run_midday_scan():
             "conviction":     float(c) if c is not None else None,
             "session":        "midday",
         }
+        entry_context[symbol].update(get_chase_context(symbol))
     save_position_state()
     if placed:
         wait_for_fills(placed)
