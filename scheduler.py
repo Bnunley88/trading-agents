@@ -76,6 +76,7 @@ entry_context            = {}   # per-symbol snapshot taken at entry (NQ futures
                                  # Written into the MAE/MFE log on exit so we can later test whether stop-outs
                                  # cluster on weak-open days. Survives restarts via position_state_cache.json.
 consecutive_loss_days    = 0
+loss_streak_last_date    = ""   # date the streak was last updated; persisted so restarts can't reset or double-count it
 daily_start_value        = 0.0
 yesterdays_exits         = []
 options_daily_cost       = 0.0
@@ -269,6 +270,8 @@ def save_position_state():
             "effective_trailing_stops": effective_trailing_stops,
             "last_signal_confirmation": last_signal_confirmation,
             "entry_context":            entry_context,
+            "consecutive_loss_days":    consecutive_loss_days,
+            "loss_streak_last_date":    loss_streak_last_date,
         }
         with open(POSITION_STATE_FILE, "w") as f:
             json.dump(data, f, indent=2)
@@ -299,6 +302,12 @@ def load_position_state():
         effective_trailing_stops.update(data.get("effective_trailing_stops", {}))
         last_signal_confirmation.update(data.get("last_signal_confirmation", {}))
         entry_context.update(data.get("entry_context", {}))
+
+        global consecutive_loss_days, loss_streak_last_date
+        consecutive_loss_days = int(data.get("consecutive_loss_days", 0) or 0)
+        loss_streak_last_date = str(data.get("loss_streak_last_date", "") or "")
+        print(f"🔁 Restored loss streak: {consecutive_loss_days} day(s) "
+              f"(last updated {loss_streak_last_date or 'never'})")
 
         print(f"🔁 Restored position state from cache: {len(entry_dates)} entry date(s), "
               f"{len(trailing_stops)} trailing stop(s), {len(profit_ceilings)} profit ceiling(s)")
@@ -857,11 +866,27 @@ def is_market_hours():
     return market_open <= now <= market_close
 
 
+def _day_start_from_account(account):
+    """The day's starting value = Alpaca's own prior-close equity (last_equity), the same
+    number Alpaca uses for its daily P&L. Using it (instead of a snapshot taken at 8:35)
+    means overnight gaps count toward the day, and a mid-day restart can recover the
+    real starting value instead of leaving the loss limit switched off. Falls back to
+    the current portfolio value only if last_equity is missing."""
+    try:
+        v = float(getattr(account, "last_equity", 0) or 0)
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    return float(account.portfolio_value)
+
+
 def is_daily_loss_limit_hit():
-    if daily_start_value <= 0:
-        return False
+    global daily_start_value
     try:
         account       = api.get_account()
+        if daily_start_value <= 0:
+            daily_start_value = _day_start_from_account(account)
         current_value = float(account.portfolio_value)
         daily_pct     = ((current_value - daily_start_value) / daily_start_value) * 100
         if daily_pct <= -DAILY_LOSS_LIMIT_PCT:
@@ -956,9 +981,10 @@ def run_morning_session():
 
     try:
         account           = api.get_account()
-        daily_start_value = float(account.portfolio_value)
+        daily_start_value = _day_start_from_account(account)
         buying_power      = float(account.buying_power)
-        print(f"📊 Day opening portfolio value: ${daily_start_value:,.2f}")
+        print(f"📊 Day opening portfolio value: ${daily_start_value:,.2f} (prior close, per Alpaca)")
+        print(f"   Portfolio value right now:   ${float(account.portfolio_value):,.2f}")
     except Exception as e:
         print(f"⚠️ Could not get account info: {e}")
         daily_start_value = 0.0
@@ -1383,11 +1409,15 @@ def run_closing_check():
 
 
 def _update_loss_streak():
-    global consecutive_loss_days, daily_start_value
-    if daily_start_value <= 0:
+    global consecutive_loss_days, daily_start_value, loss_streak_last_date
+    today = datetime.now().date().isoformat()
+    if loss_streak_last_date == today:
+        print("ℹ️ Loss streak already updated today — skipping (restart-safe).")
         return
     try:
         account       = api.get_account()
+        if daily_start_value <= 0:
+            daily_start_value = _day_start_from_account(account)
         closing_value = float(account.portfolio_value)
         daily_pnl_pct = ((closing_value - daily_start_value) / daily_start_value) * 100
 
@@ -1403,6 +1433,9 @@ def _update_loss_streak():
                 print(f"✅ Day closed up {daily_pnl_pct:.2f}% — "
                       f"resetting consecutive loss streak (was {consecutive_loss_days})")
             consecutive_loss_days = 0
+
+        loss_streak_last_date = today
+        save_position_state()
 
     except Exception as e:
         print(f"⚠️ Could not update loss streak: {e}")
